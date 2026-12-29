@@ -82,6 +82,15 @@ checkpointer=CheckpointManager.Config(
 
 A more exhaustive and up-to-date list of checkpoint config options can be found in `torchtitan/components/checkpointer/base.py` (`BaseCheckpointManager.Config`). That includes `async_mode`: the DCP manager supports all three modes, and `TorchCheckpointingManager` supports `disabled` and `async_with_pinned_mem`.
 
+## Loading quantized Hugging Face weights
+
+For a model with a quantized HF reader, such as GPT-OSS with MXFP4 experts, set
+`initial_load_in_hf=True`, `initial_load_in_hf_quantized=True` and `initial_load_path`
+to an absolute local directory. Include the shards and a complete
+`model.safetensors.index.json` mapping both weights and scales to their files.
+Both managers use the model adapter's DCP reader to dequantize the weights.
+`TorchCheckpointingManager` still uses `torch_checkpointing` for saves and resume.
+
 ## Remote storage with `TorchCheckpointingManager`
 
 `TorchCheckpointingManager` can keep checkpoints on a remote store through fsspec.
@@ -98,7 +107,7 @@ Only `gs://` is verified. A URI that carries a host or port, such as
 `hdfs://host:8020/path`, is not supported: the host would be read as part of the path.
 
 Interval saves, the final save, resume, `keep_latest_k` retention, Hugging Face export
-(`last_save_in_hf`), and Hugging Face load (`initial_load_in_hf`) all go through the
+(`last_save_in_hf`), and unquantized Hugging Face load (`initial_load_in_hf`) all go through the
 remote store. `initial_load_path` may be on other storage than `folder`, and a local
 `hf_assets_path` works with a remote `folder`, e.g. HF weights on local disk with
 checkpoints on `gs://`.

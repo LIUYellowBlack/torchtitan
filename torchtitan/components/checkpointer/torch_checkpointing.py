@@ -70,6 +70,7 @@ from .base import (
     OPTIMIZER,
     purge_thread,
 )
+from .dcp import load_hf_with_dcp
 
 logger = logging.getLogger(__name__)
 
@@ -294,6 +295,16 @@ class TorchCheckpointingManager(BaseCheckpointManager):
                     "TorchCheckpointingManager does not support async_mode='async'; "
                     "use 'disabled' or 'async_with_pinned_mem'."
                 )
+            # Only quantized imports use DCP's local HF storage reader.
+            # TODO: revisit after https://github.com/pytorch/pytorch/issues/205015.
+            if (
+                self.initial_load_in_hf_quantized
+                and self.initial_load_path
+                and filesystem.is_remote(self.initial_load_path)
+            ):
+                raise ValueError(
+                    "initial_load_in_hf_quantized requires a local initial_load_path."
+                )
 
     def __init__(
         self,
@@ -430,16 +441,32 @@ class TorchCheckpointingManager(BaseCheckpointManager):
         from_hf: bool,
         from_quantized: bool,
     ) -> None:
-        if from_quantized:
-            raise ValueError(
-                "TorchCheckpointingManager does not support loading "
-                "quantized Hugging Face checkpoints."
-            )
         if from_hf and self.sd_adapter is None:
             raise ValueError(
                 "checkpoint.initial_load_in_hf is True, but sd_adapter "
                 "is not provided."
             )
+
+        if from_quantized:
+            # The adapter's DCP reader pairs packed weights with scales using
+            # the local HF index. The native HF loader only reshards tensors.
+            assert from_hf and self.sd_adapter is not None
+            index = HF_SAFETENSORS_INDEX_FILE_TEMPLATE.format(item_key=MODEL)
+            if not self._storage.isfile(filesystem.join(checkpoint_id, index)):
+                raise ValueError(
+                    f"Loading quantized Hugging Face weights requires {index} "
+                    f"in {checkpoint_id!r}."
+                )
+            model_state = load_hf_with_dcp(
+                _unwrap_tensor_shards(states)[MODEL],
+                checkpoint_id=checkpoint_id,
+                sd_adapter=self.sd_adapter,
+                from_quantized=True,
+                # Fake ranks cannot exchange DCP load plans.
+                no_dist=_is_fake_process_group(),
+            )
+            states[MODEL].load_state_dict(model_state)
+            return
 
         is_valid_checkpoint = (
             self._is_hf_checkpoint(checkpoint_id, MODEL)

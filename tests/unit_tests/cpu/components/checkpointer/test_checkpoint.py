@@ -249,6 +249,7 @@ class TestCheckpointManager(unittest.TestCase):
         mock_load.assert_called_once_with(
             sd_adapter.to_hf.return_value,
             storage_reader=sd_adapter.get_hf_storage_reader.return_value,
+            no_dist=False,
         )
         manager.close()
 

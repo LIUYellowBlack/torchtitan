@@ -68,9 +68,13 @@ from torchtitan.components.checkpointer.torch_checkpointing import (
     TorchCheckpointingManager,
 )
 from torchtitan.config import CallableFunction
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import LoRATransform
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.nn_modules import RMSNorm
+from torchtitan.models.gpt_oss import MODEL_FLAVORS as GPT_OSS_MODEL_FLAVORS
+from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
+from torchtitan.models.gpt_oss.state_dict_adapter import GptOssStateDictAdapter
 from torchtitan.quantization._fsdp_tensor import _ShardedFSDPTensor
 
 
@@ -1461,7 +1465,89 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
             self.assertEqual([], adapter.from_hf_calls)
             manager.close()
 
-    def test_hf_load_rejects_quantized_checkpoint(self) -> None:
+    def test_quantized_hf_load_dequantizes_gpt_oss_experts(self) -> None:
+        self._check_quantized_hf_load()
+
+    def test_quantized_hf_load_under_fake_process_group(self) -> None:
+        dist.init_process_group("fake", store=FakeStore(), rank=2, world_size=4)
+        try:
+            self._check_quantized_hf_load()
+        finally:
+            dist.destroy_process_group()
+
+    def _check_quantized_hf_load(self) -> None:
+        """Read gate/up rows and their MXFP4 scales from different shards."""
+        build_config, _ = GPT_OSS_MODEL_FLAVORS["debugmodel"]
+        config = build_config(
+            attn_backend="flex", seq_len=128, parallelism=ParallelismConfig()
+        )
+        model = nn.Module()
+        layer = nn.Module()
+        model.layers = nn.ModuleList([layer])
+        layer.feed_forward = nn.Module()
+        experts = nn.Module()
+        layer.feed_forward.routed_experts = experts
+        w13 = GptOssGroupedLinear.Config(
+            group_size=2, in_features=64, out_features=2, num_linears=2
+        ).build()
+        experts.w13 = w13
+
+        key = "model.layers.0.mlp.experts.gate_up_proj"
+        # Low nibble 2 is 1, high nibble 10 is -1. Each pair of scales
+        # covers two consecutive groups of 32 input columns.
+        blocks = torch.full((2, 4, 2, 16), 0xA2, dtype=torch.uint8)
+        scales = torch.arange(119, 135, dtype=torch.uint8).view(2, 4, 2)
+        bias = torch.arange(8, dtype=torch.float32).view(2, 4)
+        with tempfile.TemporaryDirectory() as base_folder:
+            folder = Path(base_folder) / "hf"
+            folder.mkdir()
+            weights_file = "model-00001-of-00002.safetensors"
+            scales_file = "model-00002-of-00002.safetensors"
+            weights = {f"{key}_blocks": blocks, f"{key}_bias": bias}
+            save_file(weights, folder / weights_file)
+            save_file({f"{key}_scales": scales}, folder / scales_file)
+            weight_map = dict.fromkeys(weights, weights_file)
+            weight_map[f"{key}_scales"] = scales_file
+            (folder / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map})
+            )
+            manager = TorchCheckpointingManager.Config(
+                keep_latest_k=0,
+                initial_load_path=str(folder),
+                initial_load_in_hf=True,
+                initial_load_in_hf_quantized=True,
+                load_only=True,
+            ).build(
+                model_parts=[model],
+                optimizers=_Stateful("optimizer"),
+                lr_schedulers=_Stateful("scheduler"),
+                ema=None,
+                extra_states={},
+                sd_adapter=GptOssStateDictAdapter(config, hf_assets_path=None),
+                base_folder=base_folder,
+            )
+            try:
+                self.assertTrue(manager.load())
+            finally:
+                manager.close()
+
+        factors = 2.0 ** (scales.float() - 127)
+        expected = factors.unsqueeze(-1) * torch.tensor([1.0, -1.0]).repeat(16)
+        for projection in range(2):
+            torch.testing.assert_close(
+                w13.weight[:, projection], expected[:, projection::2].flatten(2)
+            )
+            torch.testing.assert_close(w13.bias[:, projection], bias[:, projection::2])
+
+    def test_quantized_hf_load_requires_a_local_path(self) -> None:
+        with self.assertRaisesRegex(ValueError, "local initial_load_path"):
+            TorchCheckpointingManager.Config(
+                initial_load_path="gs://bucket/hf",
+                initial_load_in_hf=True,
+                initial_load_in_hf_quantized=True,
+            )
+
+    def test_quantized_hf_load_requires_an_index(self) -> None:
         with tempfile.TemporaryDirectory() as base_folder:
             checkpoint_id = os.path.join(base_folder, "hf_checkpoint")
             os.makedirs(checkpoint_id)
@@ -1481,7 +1567,7 @@ class TorchCheckpointingManagerTest(unittest.TestCase):
                 sd_adapter=_StateDictAdapter(),
             )
 
-            with self.assertRaisesRegex(ValueError, "quantized"):
+            with self.assertRaisesRegex(ValueError, r"model\.safetensors\.index\.json"):
                 manager.load()
 
             self.assertEqual([], backend_manager.load_calls)

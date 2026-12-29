@@ -66,6 +66,21 @@ class AsyncMode(str, enum.Enum):
     ASYNC_WITH_PINNED_MEM = "async_with_pinned_mem"
 
 
+def load_hf_with_dcp(
+    state_dict: dict[str, Any],
+    *,
+    checkpoint_id: str,
+    sd_adapter: BaseStateDictAdapter,
+    from_quantized: bool,
+    no_dist: bool = False,
+) -> dict[str, Any]:
+    """Load HF weights using the model adapter's layout and matching DCP reader."""
+    hf_state_dict = sd_adapter.to_hf(state_dict, to_quantized_layout=from_quantized)
+    reader = sd_adapter.get_hf_storage_reader(checkpoint_id, from_quantized)
+    dcp.load(hf_state_dict, storage_reader=reader, no_dist=no_dist)
+    return sd_adapter.from_hf(hf_state_dict, is_quantized_layout=from_quantized)
+
+
 class CheckpointManager(BaseCheckpointManager):
     """This class manages the checkpointing logic for the TorchTitan trainer.
 
@@ -378,17 +393,11 @@ class CheckpointManager(BaseCheckpointManager):
                 "but sd_adapter is not provided."
             )
 
-            hf_state_dict = self.sd_adapter.to_hf(
-                state_dict, to_quantized_layout=from_quantized
-            )
-            hf_storage_reader = self.sd_adapter.get_hf_storage_reader(
-                checkpoint_id, from_quantized
-            )
-
-            dcp.load(hf_state_dict, storage_reader=hf_storage_reader)
-
-            state_dict = self.sd_adapter.from_hf(
-                hf_state_dict, is_quantized_layout=from_quantized
+            state_dict = load_hf_with_dcp(
+                state_dict,
+                checkpoint_id=checkpoint_id,
+                sd_adapter=self.sd_adapter,
+                from_quantized=from_quantized,
             )
             states[MODEL].load_state_dict(state_dict)
         else:
