@@ -26,6 +26,7 @@ from torchtitan.config.transform import (
     MXFP8LinearTransform,
     NVFP4GroupedLinearTransform,
     NVFP4LinearTransform,
+    TokenDispatcherTransform,
     transform_model_config_,
 )
 from torchtitan.models.common.activation import Sigmoid
@@ -45,7 +46,11 @@ from torchtitan.models.common.linear import (
 )
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.moe import RoutedExperts
-from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
+from torchtitan.models.common.moe.token_dispatcher import (
+    AllToAllTokenDispatcher,
+    HybridEPTokenDispatcher,
+    TorchAOTokenDispatcher,
+)
 from torchtitan.models.gpt_oss.moe import GptOssGroupedLinear
 from torchtitan.quantization import MXFP8Linear, NVFP4Linear
 from torchtitan.quantization.mxfp8.experts import _get_mxfp8_grouped_linear_cls
@@ -881,6 +886,46 @@ def _routed_experts_config() -> RoutedExperts.Config:
         w2=GroupedLinear.Config(group_size=2, in_features=128, out_features=128),
         token_dispatcher=AllToAllTokenDispatcher.Config(num_experts=2, top_k=1),
     )
+
+
+@pytest.mark.parametrize(
+    "quantize", [MXFP8GroupedLinearTransform(), NVFP4GroupedLinearTransform()]
+)
+@pytest.mark.parametrize("padding", [None, 256])
+def test_grouped_quantization_preserves_hybridep_padding(
+    monkeypatch, quantize, padding
+):
+    monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
+    dispatch = TokenDispatcherTransform(
+        dispatcher=HybridEPTokenDispatcher,
+        num_max_tokens_per_rank=65,
+        kwargs={"non_blocking_capacity_factor": 1.0, "pad_multiple": padding},
+    )
+    for transforms in ([quantize, dispatch], [dispatch, quantize]):
+        model = transform_model_config_(_routed_experts_config(), transforms)
+        dispatcher = model.token_dispatcher
+        assert isinstance(dispatcher, HybridEPTokenDispatcher.Config)
+        assert dispatcher.pad_multiple == (padding or quantize.pad_multiple)
+        assert dispatcher.non_blocking_capacity_factor == 1.0
+        assert dispatcher.num_max_tokens_per_rank == 65
+
+
+@pytest.mark.parametrize(
+    "dispatch",
+    [
+        TokenDispatcherTransform(dispatcher=AllToAllTokenDispatcher),
+        TokenDispatcherTransform(
+            dispatcher=TorchAOTokenDispatcher, kwargs={"pad_multiple": 128}
+        ),
+    ],
+)
+def test_grouped_quantization_keeps_padded_all_to_all(monkeypatch, dispatch):
+    monkeypatch.setattr(quantization_transform, "has_cuda_capability", lambda *_: True)
+    model = transform_model_config_(
+        _routed_experts_config(), [NVFP4GroupedLinearTransform(), dispatch]
+    )
+    assert isinstance(model.token_dispatcher, TorchAOTokenDispatcher.Config)
+    assert model.token_dispatcher.pad_multiple == 128
 
 
 @pytest.mark.parametrize(

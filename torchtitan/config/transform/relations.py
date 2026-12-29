@@ -15,7 +15,9 @@ from .dist_moe import DistMoeTransform
 from .lm_head_fp32 import LMHeadFP32OutputTransform
 from .lora import LoRATransform
 from .quantization import (
+    MXFP8GroupedLinearTransform,
     MXFP8LinearTransform,
+    NVFP4GroupedLinearTransform,
     NVFP4LinearTransform,
     QuantizationTransform,
 )
@@ -36,6 +38,10 @@ _BUILTIN_PRECEDES: tuple[PrecedenceRelation, ...] = (
     (ContextParallelTransform, LoRATransform),
     # Dist-MoE must create DistMoeRoutedExperts.Config before LoRA can adapt it.
     (DistMoeTransform, LoRATransform),
+    # Grouped GEMMs adapt the selected dispatcher for per-expert padding.
+    # Replacing the dispatcher afterwards would discard that alignment.
+    (TokenDispatcherTransform, MXFP8GroupedLinearTransform),
+    (TokenDispatcherTransform, NVFP4GroupedLinearTransform),
     # LoRA replaces each target projection config with an adapter and every
     # other config with a frozen dynamic subclass. Quantization and the fp32
     # lm_head convert only stock projection configs, so they run first.

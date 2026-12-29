@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import functools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import cast, TypeVar
 
 from torchtitan.models.common.linear import GroupedLinear, Linear
@@ -56,22 +56,26 @@ def swap_token_dispatcher(routed_experts_config, pad_multiple: int) -> None:
     dispatcher doesn't support it.
     """
     dispatcher = routed_experts_config.token_dispatcher
-    if isinstance(dispatcher, AllToAllTokenDispatcher.Config) and not isinstance(
-        dispatcher, TorchAOTokenDispatcher.Config
+    if isinstance(
+        dispatcher, (TorchAOTokenDispatcher.Config, HybridEPTokenDispatcher.Config)
     ):
+        # Keep a stricter alignment explicitly selected by the dispatcher.
+        existing = dispatcher.pad_multiple
+        if (
+            existing is not None
+            and existing > 0
+            and pad_multiple > 0
+            and existing % pad_multiple == 0
+        ):
+            return
+        routed_experts_config.token_dispatcher = replace(
+            dispatcher, pad_multiple=pad_multiple
+        )
+    elif isinstance(dispatcher, AllToAllTokenDispatcher.Config):
         routed_experts_config.token_dispatcher = TorchAOTokenDispatcher.Config(
             num_experts=dispatcher.num_experts,
             top_k=dispatcher.top_k,
             pad_multiple=pad_multiple,
-        )
-    elif isinstance(dispatcher, HybridEPTokenDispatcher.Config):
-        routed_experts_config.token_dispatcher = HybridEPTokenDispatcher.Config(
-            num_experts=dispatcher.num_experts,
-            top_k=dispatcher.top_k,
-            non_blocking_capacity_factor=dispatcher.non_blocking_capacity_factor,
-            pad_multiple=pad_multiple,
-            hidden_dim=dispatcher.hidden_dim,
-            num_max_tokens_per_rank=dispatcher.num_max_tokens_per_rank,
         )
     else:
         raise ValueError(
